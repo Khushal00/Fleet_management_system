@@ -1,0 +1,539 @@
+"""
+Fleet Management Domain - Repository
+
+Contains all data access operations for:
+- Fleet CRUD operations
+- Fleet statistics and summaries
+- Vehicle CRUD operations
+- Vehicle state and location tracking
+- PostGIS geospatial queries
+"""
+from typing import Optional, List, Tuple, Dict, Any
+from uuid import UUID
+from datetime import datetime
+import json
+
+from app.repositories.base import BaseRepository
+from app.domains.fleet.models import (
+    FleetResponse, FleetSummary, FleetStatistics, CreateFleetRequest,
+    VehicleResponse, VehicleDetailResponse, VehicleState, VehicleLocation
+)
+from app.models.common import PaginationParams, PaginatedResponse, DateRangeFilter
+
+
+# ============================================================================
+# FLEET REPOSITORY
+# ============================================================================
+
+class FleetRepository(BaseRepository):
+    """Repository for fleet operations"""
+    
+    def __init__(self, db, redis=None):
+        """
+        Initialize fleet repository
+        
+        Args:
+            db: Database connection
+            redis: Redis client (optional, for caching)
+        """
+        super().__init__(db)
+        self.redis = redis
+    
+    async def get_fleet(self, fleet_id: UUID) -> Optional[FleetResponse]:
+        """
+        Get fleet by ID
+        
+        Args:
+            fleet_id: Fleet ID
+            
+        Returns:
+            Fleet information or None if not found
+        """
+        query = """
+            SELECT fleet_id, fleet_name, company_name, contact_email, 
+                   contact_phone, is_active, created_at
+            FROM fleets
+            WHERE fleet_id = $1
+        """
+        row = await self._fetchrow(query, fleet_id)
+        
+        if not row:
+            return None
+        
+        return FleetResponse(**self._record_to_dict(row))
+
+    async def get_all_fleets(self) -> List[FleetResponse]:
+        """
+        Get all fleets (for SUPER_ADMIN).
+        Returns:
+            List of all fleets
+        """
+        query = """
+            SELECT fleet_id, fleet_name, company_name, contact_email,
+                   contact_phone, is_active, created_at
+            FROM fleets
+            ORDER BY fleet_name
+        """
+        rows = await self._fetch(query)
+        return [FleetResponse(**self._record_to_dict(row)) for row in rows]
+    
+    async def create_fleet(self, data: CreateFleetRequest) -> FleetResponse:
+        """
+        Create a new fleet
+        
+        Args:
+            data: Fleet creation data
+            
+        Returns:
+            Created fleet information
+        """
+        query = """
+            INSERT INTO fleets (fleet_name, company_name, contact_email, contact_phone)
+            VALUES ($1, $2, $3, $4)
+            RETURNING fleet_id, fleet_name, company_name, contact_email, 
+                      contact_phone, is_active, created_at
+        """
+        row = await self._fetchrow(
+            query,
+            data.fleet_name,
+            data.company_name,
+            data.contact_email,
+            data.contact_phone
+        )
+        
+        return FleetResponse(**self._record_to_dict(row))
+    
+    async def update_fleet(self, fleet_id: UUID, updates: Dict[str, Any]) -> Optional[FleetResponse]:
+        """
+        Update fleet information
+        
+        Args:
+            fleet_id: Fleet ID
+            updates: Fields to update
+            
+        Returns:
+            Updated fleet information or None if not found
+        """
+        # Build dynamic UPDATE query
+        set_clauses = []
+        params = []
+        param_idx = 1
+        
+        for key, value in updates.items():
+            if key in ['fleet_name', 'company_name', 'contact_email', 'contact_phone', 'is_active']:
+                set_clauses.append(f"{key} = ${param_idx}")
+                params.append(value)
+                param_idx += 1
+        
+        if not set_clauses:
+            return await self.get_fleet(fleet_id)
+        
+        params.append(fleet_id)
+        query = f"""
+            UPDATE fleets
+            SET {', '.join(set_clauses)}
+            WHERE fleet_id = ${param_idx}
+            RETURNING fleet_id, fleet_name, company_name, contact_email, 
+                      contact_phone, is_active, created_at
+        """
+        
+        row = await self._fetchrow(query, *params)
+        
+        if not row:
+            return None
+        
+        # Invalidate cache
+        if self.redis:
+            await self.redis.delete(f"fleet:{fleet_id}:summary")
+        
+        return FleetResponse(**self._record_to_dict(row))
+    
+    async def get_fleet_summary(self, fleet_id: UUID) -> Optional[FleetSummary]:
+        """
+        Get fleet summary with aggregated statistics (cached)
+        
+        Args:
+            fleet_id: Fleet ID
+            
+        Returns:
+            Fleet summary with vehicle counts, alerts, etc.
+        """
+        # Try cache first
+        cache_key = f"fleet:{fleet_id}:summary"
+        if self.redis:
+            cached = await self.redis.get(cache_key)
+            if cached:
+                return FleetSummary(**json.loads(cached))
+
+        # Cache miss - query database
+        query = """
+            SELECT
+                f.fleet_id,
+                f.fleet_name,
+                COUNT(DISTINCT v.vehicle_id) AS total_vehicles,
+                COUNT(DISTINCT CASE WHEN v.is_active = true THEN v.vehicle_id END) AS active_vehicles,
+                COUNT(DISTINCT CASE WHEN v.is_active = false THEN v.vehicle_id END) AS inactive_vehicles,
+                0 AS vehicles_in_motion,  -- Will be populated from Redis in service layer
+                COUNT(DISTINCT CASE WHEN a.resolved = false THEN a.id END) AS total_active_alerts,
+                0.0 AS avg_fuel_level,  -- Will be populated from Redis in service layer
+                COUNT(DISTINCT d.driver_id) AS total_drivers,
+                COUNT(DISTINCT CASE WHEN d.status = 'on_duty' THEN d.driver_id END) AS drivers_on_duty,
+                NOW() AS last_updated
+            FROM fleets f
+            LEFT JOIN vehicles v ON f.fleet_id = v.fleet_id
+            LEFT JOIN vehicle_alerts a ON f.fleet_id = a.fleet_id
+            LEFT JOIN drivers d ON f.fleet_id = d.fleet_id
+            WHERE f.fleet_id = $1
+            GROUP BY f.fleet_id, f.fleet_name
+        """
+
+        row = await self._fetchrow(query, fleet_id)
+
+        if not row:
+            return None
+
+        summary = FleetSummary(**self._record_to_dict(row))
+
+        # Cache the result
+        if self.redis:
+            await self.redis.setex(
+                cache_key,
+                60,  # TTL: 60 seconds
+                json.dumps(summary.model_dump(), default=str)
+            )
+
+        return summary
+
+
+# ============================================================================
+# VEHICLE REPOSITORY
+# ============================================================================
+
+class VehicleRepository(BaseRepository):
+    """Repository for vehicle operations"""
+
+    def __init__(self, db, redis=None):
+        """
+        Initialize vehicle repository
+
+        Args:
+            db: Database connection
+            redis: Redis client (optional, for state caching)
+        """
+        super().__init__(db)
+        self.redis = redis
+
+    async def get_vehicle(self, vehicle_id: UUID, fleet_id: UUID) -> Optional[VehicleResponse]:
+        """
+        Get vehicle by ID with multi-tenancy enforcement
+
+        Args:
+            vehicle_id: Vehicle ID
+            fleet_id: Fleet ID for multi-tenancy
+
+        Returns:
+            Vehicle information or None if not found
+        """
+        query = """
+            SELECT vehicle_id, fleet_id, registration_number, make, model, year,
+                   vehicle_type, status, is_active
+            FROM vehicles
+            WHERE vehicle_id = $1 AND fleet_id = $2
+        """
+        row = await self._fetchrow(query, vehicle_id, fleet_id)
+
+        if not row:
+            return None
+
+        vehicle_data = self._record_to_dict(row)
+
+        # Get current state from Redis
+        state = await self.get_vehicle_state(vehicle_id)
+        vehicle_data['current_state'] = state
+
+        # Get current location
+        location = await self.get_vehicle_location(vehicle_id, fleet_id)
+        vehicle_data['current_location'] = location
+
+        return VehicleResponse(**vehicle_data)
+
+    async def get_vehicle_detail(self, vehicle_id: UUID, fleet_id: UUID) -> Optional[VehicleDetailResponse]:
+        """
+        Get detailed vehicle information including driver assignment
+
+        Args:
+            vehicle_id: Vehicle ID
+            fleet_id: Fleet ID for multi-tenancy
+
+        Returns:
+            Detailed vehicle information or None if not found
+        """
+        query = """
+            SELECT
+                v.vehicle_id, v.fleet_id, v.registration_number, v.make, v.model, v.year,
+                v.vehicle_type, v.status, v.is_active, v.max_capacity_kg, v.has_refrigeration,
+                v.created_at, v.updated_at,
+                va.driver_id,
+                d.name AS driver_name,
+                (SELECT COUNT(*) FROM vehicle_alerts WHERE vehicle_id = v.vehicle_id AND resolved = false) AS active_alerts_count
+            FROM vehicles v
+            LEFT JOIN vehicle_assignments va ON v.vehicle_id = va.vehicle_id AND va.completed_at IS NULL
+            LEFT JOIN drivers d ON va.driver_id = d.driver_id
+            WHERE v.vehicle_id = $1 AND v.fleet_id = $2
+        """
+        row = await self._fetchrow(query, vehicle_id, fleet_id)
+
+        if not row:
+            return None
+
+        vehicle_data = self._record_to_dict(row)
+
+        # Get current state and location
+        state = await self.get_vehicle_state(vehicle_id)
+        vehicle_data['current_state'] = state
+
+        location = await self.get_vehicle_location(vehicle_id, fleet_id)
+        vehicle_data['current_location'] = location
+
+        return VehicleDetailResponse(**vehicle_data)
+
+    async def list_vehicles(self, fleet_id: UUID, pagination: PaginationParams) -> PaginatedResponse:
+        """
+        List all vehicles for a fleet with pagination
+
+        Args:
+            fleet_id: Fleet ID for multi-tenancy
+            pagination: Pagination parameters
+
+        Returns:
+            Paginated list of vehicles
+        """
+        query = """
+            SELECT vehicle_id, fleet_id, registration_number, make, model, year,
+                   vehicle_type, status, is_active
+            FROM vehicles
+            WHERE fleet_id = $1
+            ORDER BY created_at DESC
+        """
+
+        count_query = "SELECT COUNT(*) FROM vehicles WHERE fleet_id = $1"
+
+        return await self.paginate(query, count_query, [fleet_id], pagination)
+
+    async def get_vehicle_state(self, vehicle_id: UUID) -> Optional[VehicleState]:
+        """
+        Get current vehicle state from Redis (falls back to DB)
+
+        Args:
+            vehicle_id: Vehicle ID
+
+        Returns:
+            Current vehicle state or None
+        """
+        if not self.redis:
+            return None
+
+        # Try Redis first
+        cache_key = f"vehicle:{vehicle_id}:state"
+        cached = await self.redis.hgetall(cache_key)
+
+        if cached:
+            # Convert bytes to proper types
+            return VehicleState(
+                speed_kmh=float(cached.get('speed_kmh', 0)),
+                fuel_pct=float(cached.get('fuel_pct', 0)),
+                engine_temp_celsius=float(cached.get('engine_temp_celsius', 0)),
+                battery_voltage=float(cached.get('battery_voltage', 0)),
+                odometer_km=float(cached.get('odometer_km', 0)),
+                is_moving=cached.get('is_moving', 'false').lower() == 'true',
+                engine_on=cached.get('engine_on', 'false').lower() == 'true',
+                timestamp=datetime.fromisoformat(cached['timestamp'])
+            )
+
+        # Fallback to latest telemetry from DB
+        query = """
+            SELECT speed_kmh, fuel_pct, engine_temp_celsius, battery_voltage,
+                   odometer_km, is_moving, engine_on, timestamp
+            FROM vehicle_telemetry
+            WHERE vehicle_id = $1
+            ORDER BY timestamp DESC
+            LIMIT 1
+        """
+        row = await self._fetchrow(query, str(vehicle_id))
+
+        if not row:
+            return None
+
+        return VehicleState(**self._record_to_dict(row))
+
+    async def get_vehicle_location(self, vehicle_id: UUID, fleet_id: UUID) -> Optional[VehicleLocation]:
+        """
+        Get current vehicle location
+
+        Args:
+            vehicle_id: Vehicle ID
+            fleet_id: Fleet ID for multi-tenancy
+
+        Returns:
+            Current location or None
+        """
+        query = """
+            SELECT latitude, longitude, timestamp
+            FROM vehicle_telemetry
+            WHERE vehicle_id = $1 AND fleet_id = $2
+            ORDER BY timestamp DESC
+            LIMIT 1
+        """
+        row = await self._fetchrow(query, str(vehicle_id), str(fleet_id))
+
+        if not row:
+            return None
+
+        return VehicleLocation(**self._record_to_dict(row))
+
+    async def find_vehicles_near_point(
+        self,
+        fleet_id: UUID,
+        latitude: float,
+        longitude: float,
+        radius_km: float,
+        limit: int = 50
+    ) -> List[Dict[str, Any]]:
+        """
+        Find vehicles within radius of a point using PostGIS
+
+        Args:
+            fleet_id: Fleet ID for multi-tenancy
+            latitude: Center point latitude
+            longitude: Center point longitude
+            radius_km: Search radius in kilometers
+            limit: Maximum number of results
+
+        Returns:
+            List of vehicles with distance, sorted by distance
+        """
+        query = """
+            SELECT DISTINCT ON (vt.vehicle_id)
+                v.vehicle_id,
+                v.registration_number,
+                v.vehicle_type,
+                v.status,
+                vt.latitude,
+                vt.longitude,
+                vt.timestamp,
+                ST_Distance(
+                    vt.location_point,
+                    ST_MakePoint($2, $1)::geography
+                ) / 1000 AS distance_km
+            FROM vehicle_telemetry vt
+            JOIN vehicles v ON vt.vehicle_id::uuid = v.vehicle_id
+            WHERE vt.fleet_id = $3
+                AND ST_DWithin(
+                    vt.location_point,
+                    ST_MakePoint($2, $1)::geography,
+                    $4 * 1000  -- Convert km to meters
+                )
+            ORDER BY vt.vehicle_id, vt.timestamp DESC, distance_km
+            LIMIT $5
+        """
+
+        rows = await self._fetch(
+            query,
+            latitude,
+            longitude,
+            str(fleet_id),
+            radius_km,
+            limit
+        )
+
+        return self._records_to_list(rows)
+
+    async def find_vehicles_in_polygon(
+        self,
+        fleet_id: UUID,
+        polygon_coords: List[Tuple[float, float]]
+    ) -> List[Dict[str, Any]]:
+        """
+        Find vehicles within a polygon (geofencing) using PostGIS
+
+        Args:
+            fleet_id: Fleet ID for multi-tenancy
+            polygon_coords: List of (latitude, longitude) tuples defining polygon
+
+        Returns:
+            List of vehicles inside the polygon
+        """
+        # Build WKT polygon string: POLYGON((lon1 lat1, lon2 lat2, ...))
+        # Note: PostGIS uses (longitude, latitude) order
+        coords_str = ', '.join([f"{lon} {lat}" for lat, lon in polygon_coords])
+        # Close the polygon by repeating first point
+        first_lat, first_lon = polygon_coords[0]
+        coords_str += f", {first_lon} {first_lat}"
+
+        query = f"""
+            SELECT DISTINCT ON (vt.vehicle_id)
+                v.vehicle_id,
+                v.registration_number,
+                v.vehicle_type,
+                v.status,
+                vt.latitude,
+                vt.longitude,
+                vt.timestamp
+            FROM vehicle_telemetry vt
+            JOIN vehicles v ON vt.vehicle_id::uuid = v.vehicle_id
+            WHERE vt.fleet_id = $1
+                AND ST_Within(
+                    vt.location_point,
+                    ST_GeomFromText('POLYGON(({coords_str}))', 4326)::geography
+                )
+            ORDER BY vt.vehicle_id, vt.timestamp DESC
+        """
+
+        rows = await self._fetch(query, str(fleet_id))
+
+        return self._records_to_list(rows)
+
+    async def get_all_vehicle_locations(self, fleet_id: UUID) -> List[Dict[str, Any]]:
+        """
+        Get latest location for all vehicles in fleet (for map view)
+
+        Args:
+            fleet_id: Fleet ID for multi-tenancy
+
+        Returns:
+            List of vehicle locations
+        """
+        # Try cache first
+        cache_key = f"fleet:{fleet_id}:locations"
+        if self.redis:
+            cached = await self.redis.get(cache_key)
+            if cached:
+                return json.loads(cached)
+
+        query = """
+            SELECT DISTINCT ON (vt.vehicle_id)
+                v.vehicle_id,
+                v.registration_number,
+                v.vehicle_type,
+                v.status,
+                vt.latitude,
+                vt.longitude,
+                vt.timestamp
+            FROM vehicle_telemetry vt
+            JOIN vehicles v ON vt.vehicle_id::uuid = v.vehicle_id
+            WHERE vt.fleet_id = $1 AND v.is_active = true
+            ORDER BY vt.vehicle_id, vt.timestamp DESC
+        """
+
+        rows = await self._fetch(query, str(fleet_id))
+        locations = self._records_to_list(rows)
+
+        # Cache the result
+        if self.redis:
+            await self.redis.setex(
+                cache_key,
+                30,  # TTL: 30 seconds
+                json.dumps(locations, default=str)
+            )
+
+        return locations

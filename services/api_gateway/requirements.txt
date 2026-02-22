@@ -1,0 +1,17 @@
+# Web framework
+fastapi==0.109.0
+uvicorn[standard]==0.27.0
+
+# HTTP client for proxying
+httpx==0.26.0
+
+# Redis for rate limiting
+redis[hiredis]==5.0.1
+
+# Configuration
+pydantic==2.5.3
+pydantic-settings==2.1.0
+
+# JWT (optional - for gateway-level auth)
+python-jose[cryptography]==3.3.0
+

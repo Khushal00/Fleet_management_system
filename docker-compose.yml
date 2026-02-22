@@ -1,0 +1,114 @@
+version: '3.8'
+
+services:
+  # TimescaleDB (PostgreSQL with time-series + geospatial extensions)
+  timescaledb:
+    image: timescale/timescaledb-ha:pg15  # Includes PostGIS
+    container_name: fleet_timescaledb
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: fleet_user
+      POSTGRES_PASSWORD: fleet_password
+      POSTGRES_DB: fleet_monitor
+    volumes:
+      - timescale_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fleet_user -d fleet_monitor"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - fleet_network
+    restart: unless-stopped
+
+  # Redis (In-memory cache + message queue)
+  redis:
+    image: redis:7-alpine
+    container_name: fleet_redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - fleet_network
+    restart: unless-stopped
+
+  # API Gateway (Port 8000) - Single entry point for all services
+  api-gateway:
+    build:
+      context: ./services/api_gateway
+      dockerfile: Dockerfile
+    container_name: fleet_api_gateway
+    ports:
+      - "8000:8000"
+    environment:
+      - INGESTION_SERVICE_URL=http://ingestion:8001
+      - SERVING_SERVICE_URL=http://serving:8002
+      - REDIS_URL=redis://redis:6379/0
+      - RATE_LIMIT_REQUESTS=100
+      - RATE_LIMIT_WINDOW=60
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - fleet_network
+    restart: unless-stopped
+
+  # Ingestion Service (Port 8001) - Telemetry data ingestion
+  ingestion:
+    build:
+      context: ./services/ingestion
+      dockerfile: Dockerfile
+    container_name: fleet_ingestion
+    ports:
+      - "8001:8001"
+    environment:
+      - DATABASE_URL=postgresql://fleet_user:fleet_password@timescaledb:5432/fleet_monitor
+      - REDIS_URL=redis://redis:6379/0
+      - PORT=8001
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - fleet_network
+    restart: unless-stopped
+
+  # Serving Service (Port 8002) - Query API, Analytics, Dispatch
+  serving:
+    build:
+      context: ./services/serving
+      dockerfile: Dockerfile
+    container_name: fleet_serving
+    ports:
+      - "8002:8002"
+    environment:
+      - DATABASE_URL=postgresql://fleet_user:fleet_password@timescaledb:5432/fleet_monitor
+      - REDIS_URL=redis://redis:6379/0
+      - PORT=8002
+      - SECRET_KEY=your-secret-key-change-in-production
+      - ACCESS_TOKEN_EXPIRE_MINUTES=30
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - fleet_network
+    restart: unless-stopped
+
+networks:
+  fleet_network:
+    driver: bridge
+
+volumes:
+  timescale_data:
+  redis_data:
+
