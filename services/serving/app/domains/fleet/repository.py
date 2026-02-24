@@ -12,6 +12,7 @@ from typing import Optional, List, Tuple, Dict, Any
 from uuid import UUID
 from datetime import datetime
 import json
+import hashlib
 
 from app.repositories.base import BaseRepository
 from app.domains.fleet.models import (
@@ -212,6 +213,9 @@ class FleetRepository(BaseRepository):
 class VehicleRepository(BaseRepository):
     """Repository for vehicle operations"""
 
+    _AUTO_MAKES = ("Tata", "Ashok Leyland", "Mahindra", "Eicher", "BharatBenz")
+    _AUTO_MODELS = ("LPT 1613", "Dost+", "Bolero Pickup", "Pro 3015", "Bada Dost i4", "Signa 2823")
+
     def __init__(self, db, redis=None):
         """
         Initialize vehicle repository
@@ -222,6 +226,20 @@ class VehicleRepository(BaseRepository):
         """
         super().__init__(db)
         self.redis = redis
+
+    @staticmethod
+    def _short_vehicle_token(vehicle_id: Any) -> str:
+        compact = str(vehicle_id or "").replace("-", "").upper()
+        return compact[:6] or "000000"
+
+    def _auto_registration_number(self, vehicle_id: Any) -> str:
+        return f"FM-{self._short_vehicle_token(vehicle_id)}"
+
+    def _auto_vehicle_profile(self, vehicle_id: Any) -> tuple[str, str]:
+        digest = hashlib.sha1(str(vehicle_id or "").encode("utf-8")).digest()
+        make = self._AUTO_MAKES[digest[0] % len(self._AUTO_MAKES)]
+        model = self._AUTO_MODELS[digest[1] % len(self._AUTO_MODELS)]
+        return make, model
 
     async def get_vehicle(self, vehicle_id: UUID, fleet_id: UUID) -> Optional[VehicleResponse]:
         """
@@ -319,6 +337,193 @@ class VehicleRepository(BaseRepository):
         count_query = "SELECT COUNT(*) FROM vehicles WHERE fleet_id = $1"
 
         return await self.paginate(query, count_query, [fleet_id], pagination)
+
+    async def list_vehicles_with_live_data(
+        self,
+        fleet_id: UUID,
+        pagination: PaginationParams,
+        status: Optional[str] = None,
+        search: Optional[str] = None,
+        include_unregistered: bool = True,
+        exclude_demo_seed: bool = True,
+    ) -> PaginatedResponse:
+        """
+        List vehicles with latest telemetry merged in.
+
+        When include_unregistered is true, vehicles that exist in telemetry but
+        are not present in vehicles master table are also returned.
+        """
+        params: List[Any] = [fleet_id]
+        where_clauses: List[str] = []
+
+        if status:
+            params.append(status)
+            where_clauses.append(f"LOWER(vw.status) = LOWER(${len(params)})")
+
+        if search:
+            params.append(f"%{search}%")
+            where_clauses.append(
+                f"""(
+                    CAST(vw.vehicle_id AS TEXT) ILIKE ${len(params)}
+                    OR COALESCE(vw.registration_number, '') ILIKE ${len(params)}
+                    OR COALESCE(vw.make, '') ILIKE ${len(params)}
+                    OR COALESCE(vw.model, '') ILIKE ${len(params)}
+                )"""
+            )
+
+        if not include_unregistered:
+            where_clauses.append("vw.is_registered = TRUE")
+        if exclude_demo_seed:
+            where_clauses.append(
+                "(vw.registration_number IS NULL OR vw.registration_number NOT IN ('DL01AB1234', 'DL02CD5678'))"
+            )
+
+        where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+
+        base_cte = """
+            WITH latest AS (
+                SELECT DISTINCT ON (t.vehicle_id)
+                    t.vehicle_id::uuid AS vehicle_id,
+                    t.fleet_id,
+                    t.timestamp,
+                    t.latitude,
+                    t.longitude,
+                    t.speed_kmh,
+                    t.fuel_pct,
+                    t.engine_temp_celsius,
+                    t.battery_voltage,
+                    t.odometer_km,
+                    t.is_moving,
+                    t.engine_on
+                FROM vehicle_telemetry t
+                WHERE t.fleet_id = $1
+                ORDER BY t.vehicle_id, t.timestamp DESC
+            ),
+            all_ids AS (
+                SELECT vehicle_id FROM latest
+                UNION
+                SELECT v.vehicle_id
+                FROM vehicles v
+                WHERE v.fleet_id = $1
+            ),
+            vehicle_view AS (
+                SELECT
+                    i.vehicle_id,
+                    COALESCE(v.fleet_id, l.fleet_id) AS fleet_id,
+                    v.registration_number,
+                    v.make,
+                    v.model,
+                    v.year,
+                    v.vehicle_type,
+                    COALESCE(v.status, CASE WHEN COALESCE(l.is_moving, FALSE) THEN 'active' ELSE 'inactive' END) AS status,
+                    COALESCE(v.is_active, TRUE) AS is_active,
+                    (v.vehicle_id IS NOT NULL) AS is_registered,
+                    l.timestamp AS telemetry_timestamp,
+                    l.latitude,
+                    l.longitude,
+                    l.speed_kmh,
+                    l.fuel_pct,
+                    l.engine_temp_celsius,
+                    l.battery_voltage,
+                    l.odometer_km,
+                    l.is_moving,
+                    l.engine_on
+                FROM all_ids i
+                LEFT JOIN vehicles v
+                    ON v.vehicle_id = i.vehicle_id AND v.fleet_id = $1
+                LEFT JOIN latest l
+                    ON l.vehicle_id = i.vehicle_id
+            )
+        """
+
+        count_query = f"""
+            {base_cte}
+            SELECT COUNT(*)::int
+            FROM vehicle_view vw
+            {where_sql}
+        """
+        total = await self._fetchval(count_query, *params)
+        total = int(total or 0)
+
+        items_query = f"""
+            {base_cte}
+            SELECT
+                vw.vehicle_id, vw.fleet_id, vw.registration_number, vw.make, vw.model,
+                vw.year, vw.vehicle_type, vw.status, vw.is_active,
+                vw.is_registered,
+                vw.latitude, vw.longitude, vw.telemetry_timestamp,
+                vw.speed_kmh, vw.fuel_pct, vw.engine_temp_celsius,
+                vw.battery_voltage, vw.odometer_km, vw.is_moving, vw.engine_on
+            FROM vehicle_view vw
+            {where_sql}
+            ORDER BY COALESCE(vw.telemetry_timestamp, NOW()) DESC, vw.vehicle_id
+            LIMIT {pagination.limit}
+            OFFSET {pagination.offset}
+        """
+        rows = await self._fetch(items_query, *params)
+
+        items: List[Dict[str, Any]] = []
+        for row in rows:
+            data = self._record_to_dict(row)
+
+            if not data.get("registration_number"):
+                data["registration_number"] = self._auto_registration_number(data.get("vehicle_id"))
+            if not data.get("make") or not data.get("model"):
+                auto_make, auto_model = self._auto_vehicle_profile(data.get("vehicle_id"))
+                data["make"] = data.get("make") or auto_make
+                data["model"] = data.get("model") or auto_model
+            if data.get("year") is None:
+                data["year"] = 2023
+            if not data.get("vehicle_type"):
+                data["vehicle_type"] = "truck"
+
+            if data.get("latitude") is not None and data.get("longitude") is not None and data.get("telemetry_timestamp"):
+                data["current_location"] = VehicleLocation(
+                    latitude=float(data["latitude"]),
+                    longitude=float(data["longitude"]),
+                    timestamp=data["telemetry_timestamp"],
+                )
+            else:
+                data["current_location"] = None
+
+            if data.get("telemetry_timestamp"):
+                data["current_state"] = VehicleState(
+                    speed_kmh=float(data.get("speed_kmh") or 0),
+                    fuel_pct=float(data.get("fuel_pct") or 0),
+                    engine_temp_celsius=float(data.get("engine_temp_celsius") or 0),
+                    battery_voltage=float(data.get("battery_voltage") or 0),
+                    odometer_km=float(data.get("odometer_km") or 0),
+                    is_moving=bool(data.get("is_moving")),
+                    engine_on=bool(data.get("engine_on")),
+                    timestamp=data["telemetry_timestamp"],
+                )
+            else:
+                data["current_state"] = None
+
+            for field in (
+                "latitude",
+                "longitude",
+                "telemetry_timestamp",
+                "speed_kmh",
+                "fuel_pct",
+                "engine_temp_celsius",
+                "battery_voltage",
+                "odometer_km",
+                "is_moving",
+                "engine_on",
+                "is_registered",
+            ):
+                data.pop(field, None)
+
+            items.append(VehicleResponse(**data).model_dump())
+
+        return PaginatedResponse(
+            items=items,
+            total=total,
+            page=pagination.page,
+            limit=pagination.limit,
+            total_pages=(total + pagination.limit - 1) // pagination.limit if total else 0,
+        )
 
     async def get_vehicle_state(self, vehicle_id: UUID) -> Optional[VehicleState]:
         """

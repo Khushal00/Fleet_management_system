@@ -13,6 +13,8 @@ from app.api.deps import (
 from app.core.permissions import Permission
 from app.domains.monitoring.repository import AlertRepository
 from app.models.common import PaginationParams as CommonPaginationParams
+from app.models.common import DateRangeFilter
+from app.api.v1.utils.time_ranges import period_to_window
 
 router = APIRouter()
 
@@ -28,8 +30,8 @@ async def get_alert_repo(
 async def list_alerts(
     context: RequestContext = Depends(RequestContext),
     status_filter: Optional[str] = Query(None),
-    page: int = Query(1),
-    limit: int = Query(20),
+    page: int = Query(1, ge=1),
+    limit: int = Query(20, ge=1, le=100),
     repo: AlertRepository = Depends(get_alert_repo)
 ):
     """List all alerts with optional status filter."""
@@ -46,6 +48,28 @@ async def list_alerts(
             "limit": result.limit,
             "pages": result.total_pages
         }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/queue", dependencies=[Depends(check_permission(Permission.ALERTS_READ))])
+async def get_alert_queue(
+    high_priority_age_minutes: int = Query(15, ge=1, le=240),
+    limit: int = Query(100, ge=10, le=500),
+    context: RequestContext = Depends(RequestContext),
+    repo: AlertRepository = Depends(get_alert_repo),
+):
+    """Get categorized alert queue for operations monitoring."""
+    try:
+        return await repo.get_alert_queue(
+            fleet_id=context.tenant_id,
+            high_priority_age_minutes=high_priority_age_minutes,
+            limit=limit,
+        )
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -121,12 +145,23 @@ async def get_vehicle_alerts(
 async def get_alert_statistics(
     period: str = Query("day"),
     context: RequestContext = Depends(RequestContext),
+    repo: AlertRepository = Depends(get_alert_repo),
 ):
     """Get alert statistics."""
+    normalized_period, start_time, end_time = period_to_window(period)
+    stats = await repo.get_alert_statistics(
+        fleet_id=context.tenant_id,
+        date_range=DateRangeFilter(start_date=start_time, end_date=end_time),
+    )
+
     return {
-        "period": period,
-        "total_alerts": 24,
-        "active_alerts": 5,
-        "acknowledged_alerts": 19,
-        "critical_alerts": 2
+        "period": normalized_period,
+        "total_alerts": stats.total_alerts,
+        "active_alerts": stats.unresolved_alerts,
+        "acknowledged_alerts": stats.resolved_alerts,
+        "critical_alerts": stats.critical_alerts,
+        "warning_alerts": stats.warning_alerts,
+        "info_alerts": stats.info_alerts,
+        "period_start": stats.period_start,
+        "period_end": stats.period_end,
     }

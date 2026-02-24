@@ -66,5 +66,17 @@ htmlcov/
 *.pid
 *.pid.lock
 
+# Node / Frontend
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+.parcel-cache/
+.next/
+coverage/
+*.tsbuildinfo
+dist/
+
 # Alembic
 alembic/versions/*.pyc

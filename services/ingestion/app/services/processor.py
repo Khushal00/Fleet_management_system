@@ -23,6 +23,7 @@ class ProcessingResult(BaseModel):
     telemetry_written: bool = False
     state_updated: bool = False
     alerts_created: int = 0
+    alerts_resolved: int = 0
     alerts_deduplicated: int = 0
     pubsub_published: bool = False
     processing_time_ms: float = 0.0
@@ -92,18 +93,22 @@ class TelemetryProcessor:
         # Step 3: Evaluate alerts
         try:
             alert_result = await self.alert_service.evaluate_alerts(payload)
-            result.alerts_created = len(alert_result.alerts_triggered)
+            result.alerts_created = alert_result.alerts_opened
+            result.alerts_resolved = alert_result.alerts_resolved
             result.alerts_deduplicated = alert_result.alerts_deduplicated
             
             if result.alerts_created > 0:
-                print(f"  🚨 {result.alerts_created} alert(s) triggered for {vehicle_id}")
+                print(f"  🚨 {result.alerts_created} incident(s) opened for {vehicle_id}")
+
+            if result.alerts_resolved > 0:
+                print(f"  ✅ {result.alerts_resolved} incident(s) resolved for {vehicle_id}")
                 
-                # Publish each alert to Pub/Sub
-                for alert in alert_result.alerts_triggered:
-                    try:
-                        await self.pubsub_service.publish_alert(fleet_id, alert)
-                    except Exception as e:
-                        print(f"  ⚠️ Alert Pub/Sub failed: {e}")
+            # Publish each alert event (opened/resolved) to Pub/Sub
+            for alert in alert_result.alerts_triggered:
+                try:
+                    await self.pubsub_service.publish_alert(fleet_id, alert)
+                except Exception as e:
+                    print(f"  ⚠️ Alert Pub/Sub failed: {e}")
             
             if result.alerts_deduplicated > 0:
                 print(f"  ℹ️ {result.alerts_deduplicated} alert(s) deduplicated for {vehicle_id}")
@@ -129,4 +134,3 @@ class TelemetryProcessor:
         print(f"  ⏱️ Processing completed in {result.processing_time_ms:.2f}ms")
         
         return result
-

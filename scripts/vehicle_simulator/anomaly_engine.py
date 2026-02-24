@@ -74,7 +74,7 @@ class AnomalyEngine:
     def _inject_overheat(self, telemetry: Dict[str, Any]):
         """Inject engine overheat anomaly"""
         # Engine temp between threshold and critical (110-125°C)
-        telemetry["engine_temp_celsius"] = round(
+        telemetry["vehicle_state"]["engine_temp_celsius"] = round(
             random.uniform(
                 config.anomaly_overheat_threshold,
                 config.anomaly_overheat_threshold + 15
@@ -85,7 +85,7 @@ class AnomalyEngine:
     def _inject_low_fuel(self, telemetry: Dict[str, Any]):
         """Inject low fuel warning"""
         # Fuel between critical and low threshold (5-10%)
-        telemetry["fuel_percent"] = round(
+        telemetry["vehicle_state"]["fuel_pct"] = round(
             random.uniform(
                 config.anomaly_critical_fuel_threshold,
                 config.anomaly_low_fuel_threshold
@@ -96,7 +96,7 @@ class AnomalyEngine:
     def _inject_critical_fuel(self, telemetry: Dict[str, Any]):
         """Inject critical fuel level"""
         # Fuel below critical threshold (0-5%)
-        telemetry["fuel_percent"] = round(
+        telemetry["vehicle_state"]["fuel_pct"] = round(
             random.uniform(0.5, config.anomaly_critical_fuel_threshold),
             2
         )
@@ -104,7 +104,7 @@ class AnomalyEngine:
     def _inject_speeding(self, telemetry: Dict[str, Any]):
         """Inject speeding anomaly"""
         # Speed between threshold and critical (100-120 km/h)
-        telemetry["speed_kmh"] = round(
+        telemetry["vehicle_state"]["speed_kmh"] = round(
             random.uniform(
                 config.anomaly_speeding_threshold,
                 config.anomaly_critical_speeding_threshold
@@ -152,4 +152,3 @@ class AnomalyEngine:
             "critical_battery": f"Critical battery: {value}V",
         }
         return descriptions.get(anomaly_type, f"Anomaly: {anomaly_type}")
-

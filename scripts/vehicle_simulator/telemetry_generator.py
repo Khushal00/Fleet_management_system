@@ -5,6 +5,7 @@ Telemetry data generation with realistic vehicle behavior.
 import random
 from datetime import datetime, timezone
 from typing import Dict, Any
+import uuid
 from .config import config
 
 
@@ -74,23 +75,27 @@ class TelemetryGenerator:
         # Generate timestamp in ISO format with timezone
         timestamp = datetime.now(timezone.utc).isoformat()
 
-        # Extract fleet_id from vehicle_id (format: DL01AB1234 -> fleet_delhi_jaipur)
-        # Vehicle IDs start with state code: DL, MH, KA, AP
-        state_code = vehicle_id[:2] if len(vehicle_id) >= 2 else "DL"
-        fleet_map = {
-            "DL": "fleet_delhi_jaipur",
-            "MH": "fleet_mumbai_pune",
-            "KA": "fleet_bangalore_chennai",
-            "AP": "fleet_hyderabad_vijayawada"
-        }
-        fleet_id = fleet_map.get(state_code, "fleet_delhi_jaipur")
+        # Ingestion API now requires UUIDs for both vehicle_id and fleet_id.
+        vehicle_uuid = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"vehicle:{vehicle_id}"))
+        if config.simulator_fleet_id:
+            fleet_id = config.simulator_fleet_id
+        else:
+            state_code = vehicle_id[:2] if len(vehicle_id) >= 2 else "DL"
+            fleet_name_map = {
+                "DL": "fleet_delhi_jaipur",
+                "MH": "fleet_mumbai_pune",
+                "KA": "fleet_bangalore_chennai",
+                "AP": "fleet_hyderabad_vijayawada",
+            }
+            fleet_name = fleet_name_map.get(state_code, "fleet_delhi_jaipur")
+            fleet_id = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"fleet:{fleet_name}"))
 
         # Determine if moving (speed > 1 km/h)
         is_moving = speed_kmh > 1.0
 
         telemetry = {
             "timestamp": timestamp,
-            "vehicle_id": vehicle_id,
+            "vehicle_id": vehicle_uuid,
             "fleet_id": fleet_id,
             "location": {
                 "latitude": round(lat, 7),  # GPS precision ~1cm
@@ -198,4 +203,3 @@ class TelemetryGenerator:
             return min(target_temp, current_temp + 0.3)
         else:
             return max(target_temp, current_temp - 0.2)
-

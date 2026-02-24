@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Fleet UI Styled Mockup</title>
+  <style>
+    @import url('https://fonts.googleapis.com/css2?family=Manrope:wght@400;600;700;800&display=swap');
+    :root {
+      --bg:#eef4f5;
+      --panel:#ffffff;
+      --ink:#0d1f24;
+      --muted:#6b7a80;
+      --primary:#0f766e;
+      --accent:#f59e0b;
+      --danger:#dc2626;
+      --line:#dbe7ea;
+      --ok:#16a34a;
+    }
+    * { box-sizing:border-box; }
+    body { margin:0; font-family: Manrope, sans-serif; color:var(--ink); background: radial-gradient(circle at top right,#d5ebee,transparent 40%), var(--bg); }
+    .app { display:grid; grid-template-columns:260px 1fr; min-height:100vh; }
+    .side { background:#0f2025; color:#deeff2; padding:20px 16px; }
+    .brand { font-size:20px; font-weight:800; margin-bottom:20px; }
+    .nav { padding:12px; border-radius:10px; margin-bottom:8px; background:rgba(255,255,255,.03); }
+    .nav.active { background:linear-gradient(90deg,#0f766e,#115e59); color:#fff; }
+    .main { padding:20px; }
+    .top { display:flex; justify-content:space-between; align-items:center; margin-bottom:14px; }
+    .health { background:#ecfdf5; color:#166534; padding:8px 12px; border-radius:999px; font-size:13px; font-weight:700; }
+    .grid { display:grid; gap:12px; }
+    .kpis { grid-template-columns:repeat(4,1fr); margin-bottom:12px; }
+    .card { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:14px; box-shadow:0 8px 20px rgba(10,30,35,.06); }
+    .k { color:var(--muted); font-size:12px; text-transform:uppercase; letter-spacing:.08em; }
+    .v { font-size:28px; font-weight:800; margin-top:6px; }
+    .trend.up { color:var(--ok); font-size:12px; }
+    .trend.warn { color:var(--accent); font-size:12px; }
+    .layout { grid-template-columns:2fr 1fr; }
+    table { width:100%; border-collapse:collapse; }
+    th, td { text-align:left; padding:10px 8px; border-bottom:1px solid #edf2f4; font-size:14px; }
+    th { color:var(--muted); font-size:12px; text-transform:uppercase; }
+    .chip { padding:4px 10px; border-radius:999px; font-size:12px; font-weight:700; }
+    .ok { background:#ecfdf5; color:#166534; }
+    .warn { background:#fffbeb; color:#92400e; }
+    .bad { background:#fef2f2; color:#991b1b; }
+    .feed-item { border-left:3px solid var(--primary); padding:8px 10px; margin:8px 0; background:#f7fbfc; border-radius:8px; font-size:13px; }
+    .alert { display:flex; justify-content:space-between; align-items:center; padding:10px; border:1px solid var(--line); border-radius:10px; margin-bottom:8px; }
+    .btn { background:var(--primary); color:#fff; border:none; border-radius:8px; padding:6px 10px; font-weight:700; }
+    @media (max-width: 980px) {
+      .app { grid-template-columns:1fr; }
+      .kpis { grid-template-columns:repeat(2,1fr); }
+      .layout { grid-template-columns:1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <aside class="side">
+      <div class="brand">Fleet Pulse</div>
+      <div class="nav active">Dashboard</div>
+      <div class="nav">Vehicles</div>
+      <div class="nav">Alerts</div>
+      <div class="nav">Live Monitor</div>
+      <div class="nav">Analytics</div>
+      <div class="nav">Settings</div>
+    </aside>
+
+    <main class="main">
+      <div class="top">
+        <h2 style="margin:0">Operations Dashboard</h2>
+        <div class="health">System Healthy</div>
+      </div>
+
+      <section class="grid kpis">
+        <div class="card"><div class="k">Total Vehicles</div><div class="v">1,240</div><div class="trend up">+2.1% today</div></div>
+        <div class="card"><div class="k">Active Vehicles</div><div class="v">1,037</div><div class="trend up">83.6% active</div></div>
+        <div class="card"><div class="k">Active Alerts</div><div class="v" style="color:var(--danger)">19</div><div class="trend warn">4 critical</div></div>
+        <div class="card"><div class="k">Avg Fuel</div><div class="v">68%</div><div class="trend up">Stable</div></div>
+      </section>
+
+      <section class="grid layout">
+        <div class="card">
+          <h3 style="margin:0 0 8px 0">Vehicles Live Snapshot</h3>
+          <table>
+            <thead><tr><th>Vehicle</th><th>Status</th><th>Speed</th><th>Fuel</th><th>Updated</th></tr></thead>
+            <tbody>
+              <tr><td>TRK-1192</td><td><span class="chip ok">Running</span></td><td>62 km/h</td><td>74%</td><td>2s ago</td></tr>
+              <tr><td>TRK-0841</td><td><span class="chip warn">Idle</span></td><td>0 km/h</td><td>33%</td><td>5s ago</td></tr>
+              <tr><td>TRK-2190</td><td><span class="chip bad">Alert</span></td><td>88 km/h</td><td>12%</td><td>1s ago</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="card">
+          <h3 style="margin:0 0 8px 0">Realtime Feed</h3>
+          <div class="feed-item">[WS] TRK-1192 -> telemetry speed 62</div>
+          <div class="feed-item">[WS] TRK-2190 -> low fuel alert</div>
+          <div class="feed-item">[WS] TRK-0841 -> engine off</div>
+        </div>
+      </section>
+
+      <section class="card" style="margin-top:12px;">
+        <h3 style="margin:0 0 8px 0">Recent Alerts</h3>
+        <div class="alert"><span>TRK-2190 - Critical Fuel</span><button class="btn">Acknowledge</button></div>
+        <div class="alert"><span>TRK-1103 - High Engine Temp</span><button class="btn">Acknowledge</button></div>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

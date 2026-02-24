@@ -17,6 +17,8 @@ class DateTimeEncoder(json.JSONEncoder):
         if isinstance(obj, datetime):
             return obj.isoformat()
         return super().default(obj)
+
+
 from datetime import datetime, timezone
 
 

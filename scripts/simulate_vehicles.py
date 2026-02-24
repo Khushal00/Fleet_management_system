@@ -74,6 +74,12 @@ Examples:
         type=float,
         help="Anomaly rate 0.0-1.0 (overrides .env)"
     )
+
+    parser.add_argument(
+        "--fleet-id",
+        type=str,
+        help="Fixed fleet UUID for all telemetry (recommended for serving tenant visibility)"
+    )
     
     return parser.parse_args()
 
@@ -86,14 +92,13 @@ def apply_cli_overrides(args):
     
     if args.vehicles:
         config.vehicle_count = args.vehicles
-        # Distribute vehicles across fleets proportionally
-        total_default = 1000
-        ratio = args.vehicles / total_default
-        config.fleet_delhi_jaipur_count = int(250 * ratio)
-        config.fleet_mumbai_pune_count = int(300 * ratio)
-        config.fleet_bangalore_chennai_count = int(250 * ratio)
-        config.fleet_hyderabad_vijayawada_count = int(200 * ratio)
-    
+        # Distribute vehicles and keep exact total.
+        q, r = divmod(args.vehicles, 4)
+        config.fleet_delhi_jaipur_count = q + (1 if r > 0 else 0)
+        config.fleet_mumbai_pune_count = q + (1 if r > 1 else 0)
+        config.fleet_bangalore_chennai_count = q + (1 if r > 2 else 0)
+        config.fleet_hyderabad_vijayawada_count = q
+
     if args.verbose:
         config.console_verbose = True
     
@@ -105,6 +110,9 @@ def apply_cli_overrides(args):
     
     if args.anomaly_rate is not None:
         config.anomaly_rate = args.anomaly_rate
+
+    if args.fleet_id:
+        config.simulator_fleet_id = args.fleet_id
 
 
 async def main():
@@ -127,6 +135,8 @@ async def main():
     
     if config.simulator_mode in ["http", "all"]:
         print(f"Ingestion URL:     {config.ingestion_url}")
+        if config.simulator_fleet_id:
+            print(f"Fixed Fleet UUID:  {config.simulator_fleet_id}")
     
     if config.log_file_enabled:
         print(f"Log File:          {config.log_file_path}")
@@ -160,4 +170,3 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         print("\nShutdown complete.")
         sys.exit(0)
-

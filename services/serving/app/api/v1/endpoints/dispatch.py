@@ -42,6 +42,7 @@ async def find_available_vehicles(
         vehicles = await repo.find_available_vehicles(
             latitude=float(latitude),
             longitude=float(longitude),
+            fleet_id=context.tenant_id,
         )
         
         return {
@@ -49,6 +50,10 @@ async def find_available_vehicles(
             "total": len(vehicles),
             "delivery_location": delivery_location
         }
+    except HTTPException:
+        raise
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -81,6 +86,10 @@ async def assign_vehicle(
             "assignment": assignment,
             "message": f"Vehicle {vehicle_id_raw} assigned"
         }
+    except HTTPException:
+        raise
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -95,7 +104,7 @@ async def get_assignments(
 ):
     """Get all active assignments."""
     try:
-        assignments = await repo.get_active_assignments(str(context.tenant_id))
+        assignments = await repo.get_active_assignments(context.tenant_id)
         return {
             "items": assignments,
             "total": len(assignments)

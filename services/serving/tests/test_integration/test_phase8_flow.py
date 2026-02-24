@@ -110,8 +110,13 @@ def test_phase8_complete_user_journey(client: TestClient):
     assert "vehicles" in graphql_body["data"]
     assert "alerts" in graphql_body["data"]
 
-    with client.websocket_connect(f"/api/v1/ws/fleet/{tenant_id}/live") as ws:
-        ws.send_json({"kind": "phase8_ping"})
+    with client.websocket_connect(
+        f"/api/v1/ws/fleet/{tenant_id}/live",
+        headers=headers,
+    ) as ws:
+        connected = ws.receive_json()
+        assert connected["type"] == "connected"
+        assert connected["fleet_id"] == tenant_id
 
 
 @pytest.mark.integration

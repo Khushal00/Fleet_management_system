@@ -69,14 +69,47 @@ services:
     ports:
       - "8001:8001"
     environment:
-      - DATABASE_URL=postgresql://fleet_user:fleet_password@timescaledb:5432/fleet_monitor
-      - REDIS_URL=redis://redis:6379/0
-      - PORT=8001
+      - DB_HOST=timescaledb
+      - DB_PORT=5432
+      - DB_USER=fleet_user
+      - DB_PASSWORD=fleet_password
+      - DB_NAME=fleet_monitor
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - REDIS_DB=0
+      - API_PORT=8001
     depends_on:
       timescaledb:
         condition: service_healthy
       redis:
         condition: service_healthy
+    networks:
+      - fleet_network
+    restart: unless-stopped
+
+  # Ingestion Worker - Processes queued telemetry jobs
+  ingestion-worker:
+    build:
+      context: ./services/ingestion
+      dockerfile: Dockerfile
+    container_name: fleet_ingestion_worker
+    command: ["arq", "app.workers.settings.WorkerSettings"]
+    environment:
+      - DB_HOST=timescaledb
+      - DB_PORT=5432
+      - DB_USER=fleet_user
+      - DB_PASSWORD=fleet_password
+      - DB_NAME=fleet_monitor
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - REDIS_DB=0
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      ingestion:
+        condition: service_started
     networks:
       - fleet_network
     restart: unless-stopped
@@ -90,9 +123,15 @@ services:
     ports:
       - "8002:8002"
     environment:
-      - DATABASE_URL=postgresql://fleet_user:fleet_password@timescaledb:5432/fleet_monitor
-      - REDIS_URL=redis://redis:6379/0
-      - PORT=8002
+      - DB_HOST=timescaledb
+      - DB_PORT=5432
+      - DB_USER=fleet_user
+      - DB_PASSWORD=fleet_password
+      - DB_NAME=fleet_monitor
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - REDIS_DB=0
+      - API_PORT=8002
       - SECRET_KEY=your-secret-key-change-in-production
       - ACCESS_TOKEN_EXPIRE_MINUTES=30
     depends_on:
@@ -111,4 +150,3 @@ networks:
 volumes:
   timescale_data:
   redis_data:
-

@@ -145,7 +145,9 @@ async def proxy_to_ingestion(
 ):
     """Route ingestion requests to ingestion service"""
     async with httpx.AsyncClient() as client:
-        url = f"{settings.INGESTION_SERVICE_URL}/api/v1/ingest/{path}"
+        # Map gateway /api/v1/ingest/* to ingestion /api/v1/*.
+        # Example: /api/v1/ingest/telemetry -> ingestion /api/v1/telemetry
+        url = f"{settings.INGESTION_SERVICE_URL}/api/v1/{path}"
         
         # Forward request
         response = await client.request(
@@ -186,4 +188,3 @@ async def proxy_to_serving(
             content=response.json() if response.text else {},
             status_code=response.status_code
         )
-

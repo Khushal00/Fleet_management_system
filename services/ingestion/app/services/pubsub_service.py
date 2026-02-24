@@ -71,7 +71,10 @@ class PubSubService:
             "severity": alert.severity.value,
             "message": alert.message,
             "trigger_value": alert.trigger_value,
-            "threshold_value": alert.threshold_value
+            "threshold_value": alert.threshold_value,
+            "event_action": alert.event_action,
+            "resolved": alert.resolved,
+            "resolved_at": str(alert.resolved_at) if alert.resolved_at else None,
         }
         
         try:
@@ -79,4 +82,3 @@ class PubSubService:
         except Exception as e:
             print(f"⚠️ Error publishing alert to Pub/Sub: {e}")
             # Don't raise - Pub/Sub is not critical for data integrity
-

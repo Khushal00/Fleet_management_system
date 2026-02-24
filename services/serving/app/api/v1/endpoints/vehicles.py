@@ -19,6 +19,7 @@ from app.domains.fleet.repository import VehicleRepository
 from app.domains.telemetry.repository import TelemetryRepository
 from app.models.common import PaginationParams as CommonPaginationParams
 from app.models.common import DateRangeFilter
+from app.api.v1.utils.time_ranges import period_to_window
 
 router = APIRouter()
 
@@ -56,8 +57,16 @@ async def list_vehicles(
     context: RequestContext = Depends(RequestContext),
     page: int = Query(1, ge=1),
     limit: int = Query(20, ge=1, le=100),
-    status: Optional[str] = Query(None),
+    vehicle_status: Optional[str] = Query(None, alias="status"),
     search: Optional[str] = Query(None),
+    include_unregistered: bool = Query(
+        True,
+        description="Include vehicles present in telemetry even if not in vehicles master table"
+    ),
+    exclude_demo_seed: bool = Query(
+        True,
+        description="Exclude default demo seed vehicles from list"
+    ),
     repo: VehicleRepository = Depends(get_vehicle_repo)
 ):
     """
@@ -75,31 +84,21 @@ async def list_vehicles(
     """
     try:
         pagination = CommonPaginationParams(page=page, limit=limit)
-        result = await repo.list_vehicles(
+        result = await repo.list_vehicles_with_live_data(
             fleet_id=context.tenant_id,
-            pagination=pagination
+            pagination=pagination,
+            status=vehicle_status,
+            search=search,
+            include_unregistered=include_unregistered,
+            exclude_demo_seed=exclude_demo_seed,
         )
-        vehicles = result.items
-        total = result.total
-
-        if status:
-            vehicles = [v for v in vehicles if v.get("status") == status]
-            total = len(vehicles)
-        if search:
-            search_lower = search.lower()
-            vehicles = [
-                v for v in vehicles
-                if search_lower in str(v.get("registration_number", "")).lower()
-                or search_lower in str(v.get("vehicle_id", "")).lower()
-            ]
-            total = len(vehicles)
 
         return {
-            "items": vehicles,
-            "total": total,
-            "page": page,
-            "limit": limit,
-            "pages": (total + limit - 1) // limit
+            "items": result.items,
+            "total": result.total,
+            "page": result.page,
+            "limit": result.limit,
+            "pages": result.total_pages,
         }
     except Exception as e:
         raise HTTPException(
@@ -337,6 +336,7 @@ async def get_vehicle_statistics(
     vehicle_id: str,
     period: str = Query("day"),
     context: RequestContext = Depends(RequestContext),
+    db=Depends(get_db_connection),
 ):
     """
     Get vehicle statistics for a period.
@@ -351,12 +351,42 @@ async def get_vehicle_statistics(
     - fuel_consumed: Fuel consumed
     - active_hours: Hours vehicle was active
     """
+    vehicle_uuid = _parse_vehicle_uuid(vehicle_id)
+    if vehicle_uuid is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Vehicle {vehicle_id} not found",
+        )
+
+    normalized_period, start_time, end_time = period_to_window(period)
+    metrics = await db.fetchrow(
+        """
+        SELECT
+            GREATEST(MAX(odometer_km) - MIN(odometer_km), 0) AS distance_km,
+            COALESCE(AVG(speed_kmh), 0) AS avg_speed_kmh,
+            COALESCE(MAX(speed_kmh), 0) AS max_speed_kmh,
+            GREATEST(MAX(fuel_pct) - MIN(fuel_pct), 0) AS fuel_consumed_pct,
+            COALESCE(COUNT(*) FILTER (WHERE engine_on), 0) * (5.0 / 3600.0) AS active_hours
+        FROM vehicle_telemetry
+        WHERE vehicle_id = $1 AND fleet_id = $2 AND timestamp BETWEEN $3 AND $4
+        """,
+        vehicle_uuid,
+        context.tenant_id,
+        start_time,
+        end_time,
+    )
+    if not metrics:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"No telemetry data for vehicle {vehicle_id}",
+        )
+
     return {
         "vehicle_id": vehicle_id,
-        "period": period,
-        "distance_km": 156.8,
-        "avg_speed_kmh": 42.5,
-        "max_speed_kmh": 78.3,
-        "fuel_consumed": 12.5,
-        "active_hours": 3.75
+        "period": normalized_period,
+        "distance_km": round(float(metrics["distance_km"] or 0), 2),
+        "avg_speed_kmh": round(float(metrics["avg_speed_kmh"] or 0), 2),
+        "max_speed_kmh": round(float(metrics["max_speed_kmh"] or 0), 2),
+        "fuel_consumed": round(float(metrics["fuel_consumed_pct"] or 0), 2),
+        "active_hours": round(float(metrics["active_hours"] or 0), 2),
     }

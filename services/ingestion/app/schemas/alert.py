@@ -38,6 +38,7 @@ class AlertRule(BaseModel):
     severity: AlertSeverity
     field_name: str = Field(..., description="Field to check in vehicle_state")
     threshold: float = Field(..., description="Threshold value for comparison")
+    resolve_threshold: float = Field(..., description="Recovery threshold value for resolving active incidents")
     comparison: Literal["gt", "lt", "eq"] = Field(..., description="Comparison operator: gt (>), lt (<), eq (==)")
     dedup_ttl_seconds: int = Field(default=300, description="Deduplication TTL in seconds (default: 5 minutes)")
     message_template: str = Field(..., description="Alert message template")
@@ -61,6 +62,18 @@ class AlertRule(BaseModel):
             return value < self.threshold
         else:  # eq
             return value == self.threshold
+
+    def is_resolved(self, value: float) -> bool:
+        """
+        Evaluate if an active incident should auto-resolve.
+        Uses hysteresis with resolve_threshold.
+        """
+        if self.comparison == "gt":
+            return value < self.resolve_threshold
+        elif self.comparison == "lt":
+            return value > self.resolve_threshold
+        else:
+            return value == self.resolve_threshold
     
     def format_message(self, trigger_value: float, vehicle_id: str) -> str:
         """
@@ -87,6 +100,7 @@ ALERT_RULES = [
         severity=AlertSeverity.WARNING,
         field_name="speed_kmh",
         threshold=100.0,
+        resolve_threshold=95.0,
         comparison="gt",
         dedup_ttl_seconds=300,  # 5 minutes
         message_template="Vehicle {vehicle_id} is speeding: {trigger_value} km/h (limit: {threshold} km/h)"
@@ -96,6 +110,7 @@ ALERT_RULES = [
         severity=AlertSeverity.CRITICAL,
         field_name="fuel_pct",
         threshold=10.0,
+        resolve_threshold=12.0,
         comparison="lt",
         dedup_ttl_seconds=600,  # 10 minutes
         message_template="Vehicle {vehicle_id} has low fuel: {trigger_value}% (threshold: {threshold}%)"
@@ -105,6 +120,7 @@ ALERT_RULES = [
         severity=AlertSeverity.CRITICAL,
         field_name="engine_temp_celsius",
         threshold=100.0,
+        resolve_threshold=95.0,
         comparison="gt",
         dedup_ttl_seconds=300,  # 5 minutes
         message_template="Vehicle {vehicle_id} engine overheating: {trigger_value}°C (threshold: {threshold}°C)"
@@ -127,6 +143,7 @@ class Alert(BaseModel):
     message: str
     trigger_value: float
     threshold_value: float
+    event_action: Literal["opened", "updated", "resolved"] = "opened"
     resolved: bool = False
     resolved_at: Optional[datetime] = None
     
@@ -155,13 +172,15 @@ class Alert(BaseModel):
                 "threshold_value": self.threshold_value
             },
             "resolved": self.resolved,
-            "resolved_at": self.resolved_at
+            "resolved_at": self.resolved_at,
+            "event_action": self.event_action,
         }
 
 
 class AlertEvaluationResult(BaseModel):
     """Result of evaluating alerts for one telemetry message"""
     alerts_triggered: list[Alert] = Field(default_factory=list)
+    alerts_opened: int = 0
+    alerts_resolved: int = 0
     alerts_deduplicated: int = 0
     evaluation_time_ms: float = 0.0
-

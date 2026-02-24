@@ -17,13 +17,12 @@ Rate Limits (configurable):
 - Endpoint-specific: Override default limits
 """
 import logging
-import time
 from typing import Callable, Optional, Tuple
-from uuid import UUID
-from fastapi import Request, HTTPException, status
+from fastapi import Request, status
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
-from app.config import settings
+
+from app.core.redis import get_redis
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +51,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
     
     # Routes that bypass rate limiting
     EXEMPT_ROUTES = {
+        "/health",
         "/api/v1/health",
         "/api/v1/auth/login",
         "/api/v1/auth/register",
@@ -80,6 +80,20 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         """
         super().__init__(app)
         self.redis = redis
+
+    async def _ensure_redis(self) -> bool:
+        """
+        Lazily initialize Redis so middleware works even if app wiring passed None.
+        """
+        if self.redis:
+            return True
+        try:
+            self.redis = await get_redis()
+            return self.redis is not None
+        except Exception as exc:
+            logger.warning(f"Rate limiter Redis unavailable: {exc}")
+            self.redis = None
+            return False
     
     async def dispatch(self, request: Request, call_next: Callable) -> any:
         """
@@ -97,7 +111,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             return await call_next(request)
         
         # Skip rate limiting if Redis not available
-        if not self.redis:
+        if not await self._ensure_redis():
             return await call_next(request)
         
         # Get rate limit key and limit
@@ -133,9 +147,10 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             Tuple of (key, rate_limit)
         """
         # Try to get user_id from JWT
-        if request.state.user and isinstance(request.state.user, dict):
-            user_id = request.state.user.get("sub")
-            role = request.state.user.get("role", "user")
+        user = getattr(request.state, "user", None)
+        if user and isinstance(user, dict):
+            user_id = user.get("sub")
+            role = user.get("role", "user")
             
             if user_id:
                 key = f"rate_limit:user:{user_id}"
@@ -175,7 +190,10 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                 return True
             
             # Try to consume one token
-            current_tokens = int(current.decode('utf-8'))
+            if isinstance(current, bytes):
+                current_tokens = int(current.decode("utf-8"))
+            else:
+                current_tokens = int(current)
             
             if current_tokens <= 0:
                 return False  # No tokens left
@@ -206,8 +224,9 @@ def get_rate_limit_key(request: Request) -> str:
     Returns:
         Rate limit key string
     """
-    if request.state.user and isinstance(request.state.user, dict):
-        user_id = request.state.user.get("sub")
+    user = getattr(request.state, "user", None)
+    if user and isinstance(user, dict):
+        user_id = user.get("sub")
         if user_id:
             return f"rate_limit:user:{user_id}"
     

@@ -166,15 +166,16 @@ class ConsoleDisplay:
                 )
             else:
                 # Compact mode - show key metrics
-                speed = f"{telemetry.get('speed_kmh', 0):.1f} km/h"
-                fuel = f"{telemetry.get('fuel_pct', 0):.1f}%"
-                temp = f"{telemetry.get('engine_temp', 0):.1f}°C"
+                state = telemetry.get("vehicle_state", {})
+                speed = f"{state.get('speed_kmh', 0):.1f} km/h"
+                fuel = f"{state.get('fuel_pct', 0):.1f}%"
+                temp = f"{state.get('engine_temp_celsius', 0):.1f}°C"
                 
                 # Determine status
                 status_parts = []
                 if item["has_anomaly"]:
                     status_parts.append("[red]⚠️ ANOMALY[/red]")
-                if telemetry.get('speed_kmh', 0) == 0:
+                if state.get('speed_kmh', 0) == 0:
                     status_parts.append("[dim]Stationary[/dim]")
                 else:
                     status_parts.append("[green]Moving[/green]")
@@ -192,4 +193,3 @@ class ConsoleDisplay:
                 )
         
         return Panel(table, title="📡 Recent Telemetry Updates", border_style="green")
-

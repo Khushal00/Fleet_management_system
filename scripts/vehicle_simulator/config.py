@@ -27,6 +27,10 @@ class SimulatorConfig(BaseSettings):
     # HTTP Mode Settings
     ingestion_url: str = Field(default="http://localhost:8001/api/v1/telemetry")
     api_key: str = Field(default="fleet_delhi_jaipur_key", description="API key for authentication")
+    simulator_fleet_id: str = Field(
+        default="",
+        description="Optional fixed fleet UUID to use for all simulated vehicles (recommended for serving layer demo)"
+    )
     http_timeout: int = Field(default=5)
     http_retry_attempts: int = Field(default=3)
     http_retry_delay: int = Field(default=1)
@@ -136,4 +140,3 @@ class SimulatorConfig(BaseSettings):
 
 # Global config instance
 config = SimulatorConfig()
-

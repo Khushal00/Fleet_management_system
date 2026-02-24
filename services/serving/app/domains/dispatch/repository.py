@@ -10,6 +10,7 @@ Contains all data access operations for:
 from typing import Optional, List, Dict, Any
 from uuid import UUID
 from datetime import datetime
+import hashlib
 
 from app.repositories.base import BaseRepository
 from app.domains.dispatch.models import (
@@ -539,26 +540,246 @@ class AssignmentRepository(BaseRepository):
 
 class DispatchRepository(BaseRepository):
     """Repository for dispatch operations"""
+
+    _AUTO_MAKES = ("Tata", "Ashok Leyland", "Mahindra", "Eicher", "BharatBenz")
+    _AUTO_MODELS = ("LPT 1613", "Dost+", "Bolero Pickup", "Pro 3015", "Bada Dost i4", "Signa 2823")
     
     def __init__(self, db, redis=None):
         """Initialize dispatch repository"""
         super().__init__(db)
         self.redis = redis
+
+    @staticmethod
+    def _short_vehicle_token(vehicle_id: Any) -> str:
+        compact = str(vehicle_id or "").replace("-", "").upper()
+        return compact[:6] or "000000"
+
+    def _auto_registration_number(self, vehicle_id: Any) -> str:
+        return f"FM-{self._short_vehicle_token(vehicle_id)}"
+
+    def _auto_vehicle_profile(self, vehicle_id: Any) -> tuple[str, str]:
+        digest = hashlib.sha1(str(vehicle_id or "").encode("utf-8")).digest()
+        make = self._AUTO_MAKES[digest[0] % len(self._AUTO_MAKES)]
+        model = self._AUTO_MODELS[digest[1] % len(self._AUTO_MODELS)]
+        return make, model
     
-    async def find_available_vehicles(self, latitude: float, longitude: float, radius_km: float = 50, vehicle_type: Optional[str] = None) -> List[Dict[str, Any]]:
+    async def find_available_vehicles(
+        self,
+        latitude: float,
+        longitude: float,
+        fleet_id: UUID,
+        radius_km: float = 50,
+        vehicle_type: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
         """Find available vehicles within radius"""
-        return []
-    
+        params: List[Any] = [longitude, latitude, radius_km * 1000, fleet_id]
+        vehicle_type_filter = ""
+        if vehicle_type:
+            params.append(vehicle_type)
+            vehicle_type_filter = f"AND COALESCE(v.vehicle_type, 'truck') = ${len(params)}"
+
+        query = f"""
+            WITH latest AS (
+                SELECT DISTINCT ON (t.vehicle_id)
+                    t.vehicle_id,
+                    t.fleet_id,
+                    t.latitude,
+                    t.longitude,
+                    t.speed_kmh,
+                    t.fuel_pct,
+                    t.timestamp
+                FROM vehicle_telemetry t
+                WHERE t.fleet_id = $4
+                    AND t.latitude IS NOT NULL
+                    AND t.longitude IS NOT NULL
+                ORDER BY t.vehicle_id, t.timestamp DESC
+            ),
+            active_assignments AS (
+                SELECT vehicle_id
+                FROM vehicle_assignments
+                WHERE completed_at IS NULL
+            )
+            SELECT
+                l.vehicle_id::text AS vehicle_id,
+                v.registration_number,
+                COALESCE(v.vehicle_type, 'truck') AS vehicle_type,
+                COALESCE(v.status, CASE WHEN COALESCE(l.speed_kmh, 0) > 1 THEN 'active' ELSE 'inactive' END) AS status,
+                l.fuel_pct,
+                l.latitude,
+                l.longitude,
+                l.timestamp,
+                ROUND((
+                    ST_Distance(
+                        ST_SetSRID(ST_MakePoint(l.longitude, l.latitude), 4326)::geography,
+                        ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography
+                    ) / 1000.0
+                )::numeric, 3) AS distance_km
+            FROM latest l
+            LEFT JOIN vehicles v ON v.vehicle_id = l.vehicle_id AND v.fleet_id = $4
+            LEFT JOIN active_assignments aa ON aa.vehicle_id = l.vehicle_id
+            WHERE aa.vehicle_id IS NULL
+                {vehicle_type_filter}
+                AND ST_DWithin(
+                    ST_SetSRID(ST_MakePoint(l.longitude, l.latitude), 4326)::geography,
+                    ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography,
+                    $3
+                )
+            ORDER BY distance_km ASC
+            LIMIT 100
+        """
+        rows = await self._fetch(query, *params)
+        items = self._records_to_list(rows)
+        for row in items:
+            if not row.get("registration_number"):
+                row["registration_number"] = self._auto_registration_number(row.get("vehicle_id"))
+            if not row.get("make") or not row.get("model"):
+                make, model = self._auto_vehicle_profile(row.get("vehicle_id"))
+                row["make"] = row.get("make") or make
+                row["model"] = row.get("model") or model
+        return items
+
     async def assign_vehicle(self, vehicle_id: UUID, delivery_id: str, pickup_lat: float, pickup_lon: float, delivery_lat: float, delivery_lon: float) -> Dict[str, Any]:
         """Assign vehicle to delivery"""
+        vehicle = await self._fetchrow(
+            """
+            SELECT vehicle_id, fleet_id
+            FROM vehicles
+            WHERE vehicle_id = $1
+            """,
+            vehicle_id,
+        )
+        if not vehicle:
+            latest = await self._fetchrow(
+                """
+                SELECT vehicle_id, fleet_id
+                FROM vehicle_telemetry
+                WHERE vehicle_id = $1
+                ORDER BY timestamp DESC
+                LIMIT 1
+                """,
+                vehicle_id,
+            )
+            if not latest:
+                raise Exception(f"Vehicle {vehicle_id} not found in fleet vehicles or telemetry")
+            make, model = self._auto_vehicle_profile(vehicle_id)
+            registration = self._auto_registration_number(vehicle_id)
+            inserted = await self._fetchrow(
+                """
+                INSERT INTO vehicles (
+                    vehicle_id, fleet_id, registration_number, make, model, year, vehicle_type, status, is_active
+                ) VALUES (
+                    $1, $2, $3, $4, $5, 2023, 'truck', 'active', TRUE
+                )
+                ON CONFLICT (vehicle_id) DO UPDATE
+                SET fleet_id = EXCLUDED.fleet_id
+                RETURNING vehicle_id, fleet_id
+                """,
+                latest["vehicle_id"],
+                latest["fleet_id"],
+                registration,
+                make,
+                model,
+            )
+            vehicle = inserted
+
+        in_use = await self._fetchval(
+            """
+            SELECT EXISTS(
+                SELECT 1 FROM vehicle_assignments
+                WHERE vehicle_id = $1 AND completed_at IS NULL
+            )
+            """,
+            vehicle_id,
+        )
+        if in_use:
+            raise Exception(f"Vehicle {vehicle_id} already has an active assignment")
+
+        driver = await self._fetchrow(
+            """
+            SELECT d.driver_id
+            FROM drivers d
+            LEFT JOIN vehicle_assignments va
+                ON va.driver_id = d.driver_id AND va.completed_at IS NULL
+            WHERE d.fleet_id = $1
+                AND d.status = 'on_duty'
+                AND va.assignment_id IS NULL
+            ORDER BY d.rating DESC, d.total_deliveries DESC, d.created_at ASC
+            LIMIT 1
+            """,
+            vehicle["fleet_id"],
+        )
+        if not driver:
+            raise Exception("No available on-duty driver found for this fleet")
+
+        assignment = await self._fetchrow(
+            """
+            INSERT INTO vehicle_assignments (
+                vehicle_id,
+                driver_id,
+                status,
+                pickup_location,
+                delivery_location,
+                item_type,
+                item_weight_kg,
+                assigned_at
+            )
+            VALUES (
+                $1, $2, 'pending',
+                $3::jsonb,
+                $4::jsonb,
+                $5,
+                $6,
+                NOW()
+            )
+            RETURNING assignment_id, vehicle_id, driver_id, status, assigned_at
+            """,
+            vehicle_id,
+            driver["driver_id"],
+            {
+                "lat": pickup_lat,
+                "lng": pickup_lon,
+                "delivery_id": delivery_id,
+            },
+            {
+                "lat": delivery_lat,
+                "lng": delivery_lon,
+            },
+            "delivery",
+            0,
+        )
         return {
-            "id": UUID(int=1),
-            "vehicle_id": vehicle_id,
+            "assignment_id": str(assignment["assignment_id"]),
+            "vehicle_id": str(assignment["vehicle_id"]),
+            "driver_id": str(assignment["driver_id"]),
             "delivery_id": delivery_id,
-            "status": "ASSIGNED",
-            "assigned_at": datetime.now()
+            "status": assignment["status"],
+            "assigned_at": assignment["assigned_at"].isoformat(),
         }
     
     async def get_active_assignments(self, fleet_id: UUID) -> List[Dict[str, Any]]:
         """Get active assignments for fleet"""
-        return []
+        rows = await self._fetch(
+            """
+            SELECT
+                va.assignment_id::text AS assignment_id,
+                va.vehicle_id::text AS vehicle_id,
+                va.driver_id::text AS driver_id,
+                va.status,
+                va.pickup_location,
+                va.delivery_location,
+                COALESCE(va.pickup_location->>'delivery_id', '') AS delivery_id,
+                va.assigned_at,
+                va.started_at,
+                v.registration_number,
+                d.name AS driver_name
+            FROM vehicle_assignments va
+            JOIN vehicles v ON v.vehicle_id = va.vehicle_id
+            LEFT JOIN drivers d ON d.driver_id = va.driver_id
+            WHERE v.fleet_id = $1
+                AND va.completed_at IS NULL
+            ORDER BY va.assigned_at DESC
+            LIMIT 200
+            """,
+            fleet_id,
+        )
+        return self._records_to_list(rows)

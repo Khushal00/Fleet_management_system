@@ -103,7 +103,7 @@ class TelemetryRepository(BaseRepository):
             str(fleet_id),
             date_range.start_date,
             date_range.end_date,
-            pagination.page_size,
+            pagination.limit,
             pagination.offset
         )
         
@@ -199,4 +199,3 @@ class TelemetryRepository(BaseRepository):
         )
         
         return self._records_to_list(rows)
-

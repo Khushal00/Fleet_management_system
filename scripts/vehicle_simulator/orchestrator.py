@@ -203,10 +203,19 @@ class SimulationOrchestrator:
                 vehicle.state.vehicle_id
             )
 
-            if not success:
+            if success:
+                self.console_display.update_stats(
+                    total_sent=self.console_display.stats["total_sent"] + 1,
+                    anomalies_detected=self.console_display.stats["anomalies_detected"] + (1 if has_anomaly else 0),
+                )
+            else:
                 self.console_display.update_stats(
                     total_errors=self.console_display.stats["total_errors"] + 1
                 )
+                if config.console_verbose and error:
+                    self.console_display.console.print(
+                        f"[red]HTTP send failed for {vehicle.state.vehicle_id}: {error}[/red]"
+                    )
 
         # File mode - write to file
         if (config.simulator_mode in ["file", "all"] or config.log_file_enabled) and self.file_logger:
@@ -260,4 +269,3 @@ class SimulationOrchestrator:
             self.console_display.console.print(f"  File: {file_stats['current_file']}")
 
         self.console_display.console.print("\n[green]✓ Simulation stopped successfully[/green]")
-

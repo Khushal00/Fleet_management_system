@@ -9,7 +9,7 @@ Contains all data access operations for:
 """
 from typing import Optional, List, Dict, Any
 from uuid import UUID
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from app.repositories.base import BaseRepository
 from app.domains.monitoring.models import AlertResponse, AlertStatistics
@@ -238,3 +238,120 @@ class AlertRepository(BaseRepository):
 
         return AlertStatistics(**stats_data)
 
+    async def get_alert_queue(
+        self,
+        fleet_id: UUID,
+        high_priority_age_minutes: int = 15,
+        limit: int = 100,
+    ) -> dict:
+        """
+        Build categorized alert queue for operations monitoring.
+
+        Returns:
+            {
+              "high_priority": [...],
+              "open_critical": [...],
+              "open_warning": [...],
+              "open_info": [...],
+              "recently_resolved": [...],
+              "counts": {...}
+            }
+        """
+        hp_before = datetime.utcnow() - timedelta(minutes=high_priority_age_minutes)
+        fleet = str(fleet_id)
+
+        base_select = """
+            SELECT id, timestamp, vehicle_id, fleet_id, alert_type, severity,
+                   message, metadata, resolved, resolved_at, created_at
+            FROM vehicle_alerts
+            WHERE fleet_id = $1
+        """
+
+        high_priority_query = (
+            base_select
+            + """
+              AND resolved = false
+              AND severity = 'critical'
+              AND COALESCE(created_at, timestamp) <= $2
+            ORDER BY COALESCE(created_at, timestamp) ASC
+            LIMIT $3
+            """
+        )
+        open_critical_query = (
+            base_select
+            + """
+              AND resolved = false
+              AND severity = 'critical'
+              AND COALESCE(created_at, timestamp) > $2
+            ORDER BY timestamp DESC
+            LIMIT $3
+            """
+        )
+        open_warning_query = (
+            base_select
+            + """
+              AND resolved = false
+              AND severity = 'warning'
+            ORDER BY timestamp DESC
+            LIMIT $2
+            """
+        )
+        open_info_query = (
+            base_select
+            + """
+              AND resolved = false
+              AND severity = 'info'
+            ORDER BY timestamp DESC
+            LIMIT $2
+            """
+        )
+        resolved_query = (
+            base_select
+            + """
+              AND resolved = true
+            ORDER BY COALESCE(resolved_at, timestamp) DESC
+            LIMIT $2
+            """
+        )
+
+        high_priority_rows = await self._fetch(high_priority_query, fleet, hp_before, limit)
+        open_critical_rows = await self._fetch(open_critical_query, fleet, hp_before, limit)
+        open_warning_rows = await self._fetch(open_warning_query, fleet, limit)
+        open_info_rows = await self._fetch(open_info_query, fleet, limit)
+        resolved_rows = await self._fetch(resolved_query, fleet, limit)
+
+        counts_row = await self._fetchrow(
+            """
+            SELECT
+                COUNT(*) FILTER (WHERE resolved = false) AS open_total,
+                COUNT(*) FILTER (WHERE resolved = false AND severity = 'critical') AS open_critical_total,
+                COUNT(*) FILTER (WHERE resolved = false AND severity = 'warning') AS open_warning_total,
+                COUNT(*) FILTER (WHERE resolved = false AND severity = 'info') AS open_info_total,
+                COUNT(*) FILTER (
+                    WHERE resolved = false
+                      AND severity = 'critical'
+                      AND COALESCE(created_at, timestamp) <= $2
+                ) AS high_priority_total
+            FROM vehicle_alerts
+            WHERE fleet_id = $1
+            """,
+            fleet,
+            hp_before,
+        )
+
+        return {
+            "high_priority": [self._record_to_dict(r) for r in high_priority_rows],
+            "open_critical": [self._record_to_dict(r) for r in open_critical_rows],
+            "open_warning": [self._record_to_dict(r) for r in open_warning_rows],
+            "open_info": [self._record_to_dict(r) for r in open_info_rows],
+            "recently_resolved": [self._record_to_dict(r) for r in resolved_rows],
+            "counts": self._record_to_dict(counts_row) if counts_row else {
+                "open_total": 0,
+                "open_critical_total": 0,
+                "open_warning_total": 0,
+                "open_info_total": 0,
+                "high_priority_total": 0,
+            },
+            "high_priority_age_minutes": high_priority_age_minutes,
+            "limit": limit,
+        }

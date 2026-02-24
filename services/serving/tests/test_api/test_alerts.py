@@ -27,6 +27,11 @@ def test_list_alerts(client, auth_headers):
     assert "total" in data
 
 
+def test_list_alerts_rejects_invalid_limit(client, auth_headers):
+    r = client.get("/api/v1/alerts", params={"page": 1, "limit": 200}, headers=auth_headers)
+    assert r.status_code == 422
+
+
 def test_get_alert(client, auth_headers):
     r = client.get("/api/v1/alerts/1", headers=auth_headers)
     assert r.status_code in (200, 404)

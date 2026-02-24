@@ -34,5 +34,8 @@ class WebSocketManager:
         for connection in stale:
             self.disconnect(fleet_id, connection)
 
+    def active_fleet_ids(self) -> List[str]:
+        return list(self._connections.keys())
+
 
 ws_manager = WebSocketManager()

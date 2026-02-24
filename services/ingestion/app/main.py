@@ -75,7 +75,12 @@ async def root():
         status="healthy",
         service=settings.service_name,
         version=settings.service_version,
-        timestamp=datetime.utcnow()
+        timestamp=datetime.utcnow(),
+        dependencies={
+            "redis": "unknown",
+            "timescaledb": "unknown",
+            "arq_queue": {"status": "unknown"},
+        }
     )
 
 
@@ -118,4 +123,3 @@ async def health_check():
             "arq_queue": queue_info
         }
     )
-
